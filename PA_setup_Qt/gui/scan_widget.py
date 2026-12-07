@@ -20,6 +20,8 @@ from PyQt6.QtCore import QThread, QObject, QTimer, pyqtSignal, pyqtSlot
 
 from pa_hardware.stage import MAX_SPEED_MM_S, MM_S_PER_SPEED_UNIT
 
+from gui import metadata
+
 _DEFAULT_SCAN_DIR = Path("/home/xray/Documents/setup/traces/scans")
 # A position never advances on a timeout — it waits for genuine triggered
 # captures for as long as it takes (only a user Stop breaks out early), so
@@ -225,6 +227,10 @@ class ScanWidget(QWidget):
         self._worker: _ScanWorker | None = None
         self._pos_thread: QThread | None = None
         self._pos_worker: _StagePositionWorker | None = None
+        # metadata.json of the running scan, rewritten as positions are saved
+        self._scan_meta: dict | None = None
+        self._scan_meta_path: Path | None = None
+        self._scan_stop_requested = False
         self._setup_ui()
 
         # Cheap UI-thread check (a plain attribute read, no I/O) to blank
@@ -510,6 +516,36 @@ class ScanWidget(QWidget):
         out_dir = base_dir / f"{name}_{stamp}"
         out_dir.mkdir(parents=True, exist_ok=True)
 
+        self._scan_stop_requested = False
+        self._scan_meta_path = out_dir / "metadata.json"
+        self._scan_meta = {
+            "scan_name": name,
+            "started_at": metadata.now_iso(),
+            "finished_at": None,
+            "status": "running",
+            "scan": {
+                "start_mm": self._spin_start.value(),
+                "stop_mm": self._spin_stop.value(),
+                "step_mm": self._spin_step.value(),
+                "positions_mm": positions,
+                "averages_per_position": self._spin_average.value(),
+                "settle_time_s": self._spin_settle.value(),
+                "move_speed_mm_s": self._spin_move_speed.value(),
+                "return_to_start": self._chk_return.isChecked(),
+                "return_speed_mm_s": self._spin_return_speed.value(),
+            },
+            "file_columns": ["time_us", "voltage_mv"],
+            "file_contents": "average of averages_per_position triggered captures; "
+                             "time 0 = trigger event",
+            # Settings the scan captures with (read from the Oscilloscope
+            # tab just above), and the laser as of the scan start.
+            **self._osc_widget.acquisition_metadata(),
+            "positions_saved": [],
+            "errors": [],
+            "laser_at_end": None,
+        }
+        self._write_scan_meta()
+
         self._osc_widget.set_scan_active(True)
         self._grp_positions.setEnabled(False)
         self._grp_acquisition.setEnabled(False)
@@ -531,6 +567,7 @@ class ScanWidget(QWidget):
         self._worker.moveToThread(self._thread)
         self._thread.started.connect(self._worker.run)
         self._worker.progress.connect(self._on_progress)
+        self._worker.position_saved.connect(self._on_position_saved)
         self._worker.log.connect(self.log_message)
         self._worker.error.connect(self._on_error)
         self._worker.finished.connect(self._on_finished)
@@ -539,6 +576,7 @@ class ScanWidget(QWidget):
         self._thread.start()
 
     def _on_stop_scan(self) -> None:
+        self._scan_stop_requested = True
         if self._worker:
             self._worker.stop()
         try:
@@ -556,6 +594,33 @@ class ScanWidget(QWidget):
     @pyqtSlot(str)
     def _on_error(self, msg: str) -> None:
         self.log_message.emit(f"[Scan] Error: {msg}")
+        if self._scan_meta is not None:
+            self._scan_meta["errors"].append({"at": metadata.now_iso(), "message": msg})
+            self._write_scan_meta()
+
+    @pyqtSlot(int, float, str)
+    def _on_position_saved(self, index: int, pos_mm: float, path: str) -> None:
+        if self._scan_meta is None:
+            return
+        laser = self._osc_widget.laser_metadata() or {}
+        self._scan_meta["positions_saved"].append({
+            "index": index,
+            "position_mm": pos_mm,
+            "file": Path(path).name,
+            "saved_at": metadata.now_iso(),
+            "laser_measured_repetition_rate_hz": laser.get("measured_repetition_rate_hz"),
+        })
+        self._write_scan_meta()
+
+    def _write_scan_meta(self) -> None:
+        """Rewritten after every position, so an interrupted scan still has
+        metadata for everything it saved. Never allowed to break the scan."""
+        if self._scan_meta is None or self._scan_meta_path is None:
+            return
+        try:
+            metadata.write_json(self._scan_meta_path, self._scan_meta)
+        except Exception as exc:
+            self.log_message.emit(f"[Scan] Could not write {self._scan_meta_path}: {exc}")
 
     @pyqtSlot()
     def _on_finished(self) -> None:
@@ -564,6 +629,18 @@ class ScanWidget(QWidget):
             self._thread.wait()
         self._thread = None
         self._worker = None
+        if self._scan_meta is not None:
+            meta = self._scan_meta
+            meta["finished_at"] = metadata.now_iso()
+            if meta["errors"]:
+                meta["status"] = "error"
+            elif self._scan_stop_requested:
+                meta["status"] = "stopped by user"
+            else:
+                meta["status"] = "complete"
+            meta["laser_at_end"] = self._osc_widget.laser_metadata()
+            self._write_scan_meta()
+            self._scan_meta = None
         self._osc_widget.set_scan_active(False)
         self._grp_positions.setEnabled(True)
         self._grp_acquisition.setEnabled(True)

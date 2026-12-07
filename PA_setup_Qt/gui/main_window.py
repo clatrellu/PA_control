@@ -77,6 +77,10 @@ class MainWindow(QMainWindow):
 
         self._laser_status_thread: QThread | None = None
         self._laser_status_worker: _LaserStatusWorker | None = None
+        # Latest polled laser status (and when it arrived), for the metadata
+        # saved with traces and scans — see _laser_metadata().
+        self._last_laser_status: dict | None = None
+        self._last_laser_status_at = 0.0
 
         scope_label = _SCOPE_NAMES.get(scope_type, scope_type)
         title = f"PA Setup Control — {scope_label}"
@@ -227,6 +231,7 @@ class MainWindow(QMainWindow):
 
         self._scope_widget = OscilloscopeWidget(self._scope)
         self._scope_widget.log_message.connect(self._log)
+        self._scope_widget.set_laser_metadata_provider(self._laser_metadata)
 
         self._scan_widget = ScanWidget(self._stage, self._scope, self._scope_widget)
         self._scan_widget.log_message.connect(self._log)
@@ -257,6 +262,7 @@ class MainWindow(QMainWindow):
     def _auto_connect_mock(self) -> None:
         self._set_status(self._lbl_laser_status, True)
         self._laser_widget.set_connected(True)
+        self._sync_laser_rate_setpoint()
         self._start_laser_status_polling()
         self._stage.connect(self._stage_port.text(), address=self._stage_address.value())
         self._set_status(self._lbl_stage_status, True)
@@ -267,11 +273,24 @@ class MainWindow(QMainWindow):
     # Connection slots
     # ------------------------------------------------------------------
 
+    def _sync_laser_rate_setpoint(self) -> None:
+        """Show the laser's own rep. rate setpoint in the rate box. The laser
+        keeps it between sessions, so the box's default would otherwise claim
+        a rate the laser isn't firing at (seen: box 10 Hz, laser ~60 Hz)."""
+        try:
+            self._laser_widget.update_rate_setpoint(self._laser.get_internal_rate_setpoint())
+        except Exception as e:
+            self._log(
+                f"Could not read the laser's rep. rate setpoint ({e}) — "
+                "the value shown may not match the laser; re-enter it."
+            )
+
     @pyqtSlot()
     def _on_laser_connect(self) -> None:
         if self._laser.is_connected:
             self._stop_laser_status_polling()
             self._laser.disconnect()
+            self._last_laser_status = None
             self._set_status(self._lbl_laser_status, False)
             self._laser_widget.set_connected(False)
             self._btn_laser_connect.setText("Connect")
@@ -281,6 +300,7 @@ class MainWindow(QMainWindow):
                 self._laser.connect(self._laser_port.text())
                 self._set_status(self._lbl_laser_status, True)
                 self._laser_widget.set_connected(True)
+                self._sync_laser_rate_setpoint()
                 self._btn_laser_connect.setText("Disconnect")
                 self._log(f"Laser connected on {self._laser_port.text()}.")
                 self._start_laser_status_polling()
@@ -364,7 +384,39 @@ class MainWindow(QMainWindow):
 
     @pyqtSlot(dict)
     def _on_laser_status(self, status: dict) -> None:
+        self._last_laser_status = status
+        self._last_laser_status_at = time.monotonic()
         self._laser_widget.update_status(status)
+
+    def _laser_metadata(self) -> dict:
+        """Laser settings for the metadata saved with traces and scans.
+
+        Uses the last status from the background polling (every 2 s) rather
+        than querying the laser here: that's several serial round-trips,
+        which would stall the GUI on every save. status_age_s says how old
+        the readings are.
+        """
+        if not self._laser.is_connected:
+            return {"connected": False}
+        data = {
+            "connected": True,
+            "model": type(self._laser).__name__,
+            "internal_rate_setpoint_hz": self._laser_widget.rate_setpoint(),
+        }
+        status = self._last_laser_status
+        if status is None:
+            data["status"] = "not polled yet"
+            return data
+        data.update({
+            "emission_on": status["enabled"],
+            "trigger_source": status["trigger_source"],
+            "measured_repetition_rate_hz": status["repetition_rate_hz"],
+            "operating_state": status["operating_state"],
+            "fault": status["fault"],
+            "serial_number": status["serial_number"],
+            "status_age_s": round(time.monotonic() - self._last_laser_status_at, 1),
+        })
+        return data
 
     @pyqtSlot(str)
     def _on_laser_status_error(self, message: str) -> None:

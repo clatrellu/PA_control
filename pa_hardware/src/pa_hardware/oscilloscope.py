@@ -105,7 +105,7 @@ class OscilloscopeController:
         # e.g. a laser sync pulse wired into CH2 while CH1 is recorded.
         # None means "trigger on the data channel itself" (the old behavior).
         self._trigger_channel: str | None = None
-        self._trigger_range = "20 V"
+        self._trigger_range = "1 V"
         self._trigger_edge = "rising"  # "rising" or "falling"
         # Set in connect(): whether the firmware answers ACQ:TRIG:FILL? at
         # all. If not, capture_block just uses its fixed settle wait.
@@ -316,7 +316,7 @@ class OscilloscopeController:
     def configure_trigger_channel(
         self,
         channel: str | None,
-        range_label: str = "20 V",
+        range_label: str = "1 V",
         edge: str = "rising",
     ) -> None:
         """Set which channel the trigger fires on, independent of the data
@@ -657,7 +657,7 @@ class MockOscilloscopeController:
         self._range = range_label
 
     def configure_trigger_channel(
-        self, channel: str | None, range_label: str = "20 V", edge: str = "rising"
+        self, channel: str | None, range_label: str = "1 V", edge: str = "rising"
     ) -> None:
         pass  # simulated capture ignores trigger source entirely
 

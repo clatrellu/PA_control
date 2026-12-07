@@ -68,7 +68,10 @@ class LaserWidget(QGroupBox):
         self._spin_rate.setSingleStep(10.0)
         self._spin_rate.setDecimals(0)
         self._spin_rate.setSuffix(" Hz")
-        self._spin_rate.setValue(10.0)
+        self._spin_rate.setValue(10.0)  # placeholder until update_rate_setpoint() on connect
+        # Send only on Enter / focus loss / arrow steps — otherwise typing
+        # "300" sends 3, 30, then 300 Hz to the laser.
+        self._spin_rate.setKeyboardTracking(False)
         self._spin_rate.valueChanged.connect(self._on_rate_changed)
         layout.addWidget(self._spin_rate)
 
@@ -150,6 +153,19 @@ class LaserWidget(QGroupBox):
             self._lbl_autostart.setText("--")
             self._lbl_leds.setText("--")
             self._lbl_hours.setText("--")
+
+    def rate_setpoint(self) -> float:
+        """Internal rep. rate setpoint as shown (synced from the laser on connect)."""
+        return self._spin_rate.value()
+
+    def update_rate_setpoint(self, rate_hz: float) -> None:
+        """Show the laser's own internal-rate setpoint without sending it
+        back. The laser keeps its setpoint between sessions (and the Cobolt
+        software can change it), so the spin box's startup default can't be
+        trusted to match what the laser will actually fire at."""
+        self._spin_rate.blockSignals(True)
+        self._spin_rate.setValue(rate_hz)
+        self._spin_rate.blockSignals(False)
 
     def update_repetition_rate(self, rate_hz: float) -> None:
         self._lbl_actual.setText(f"{rate_hz:.1f} Hz")

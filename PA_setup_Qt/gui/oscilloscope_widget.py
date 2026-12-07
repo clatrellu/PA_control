@@ -10,15 +10,21 @@ import numpy as np
 import pyqtgraph as pg
 from PyQt6.QtWidgets import (
     QWidget, QVBoxLayout, QHBoxLayout, QGroupBox,
-    QLabel, QPushButton, QDoubleSpinBox, QComboBox,
+    QLabel, QPushButton, QDoubleSpinBox, QSpinBox, QComboBox,
     QFileDialog, QSizePolicy, QCheckBox,
 )
 from PyQt6.QtCore import Qt, QThread, QObject, pyqtSignal, pyqtSlot
 
 from pa_hardware.oscilloscope import OscilloscopeController
-from gui import scope_process
+from gui import metadata, scope_process
 
-_AVERAGE_N = 50
+# Number of captures averaged: default for the GUI's "N" box, and its
+# maximum (each buffered trace is up to 16384 samples x 8 bytes = 131 kB,
+# so 5000 traces can take ~650 MB at full record length).
+_AVERAGE_N_DEFAULT = 50
+_AVERAGE_N_MAX = 5000
+# Subfolder (next to the averaged CSV) for "Save Avg + Singles".
+_SINGLES_SUBFOLDER = "single_traces"
 _RATE_WINDOW_N = 20  # frames averaged over for the live acquisition-rate readout
 # Minimum time between plot redraws. Redrawing every frame at the laser's
 # 100 Hz kept the GUI thread busy holding Python's GIL, which delayed the
@@ -167,15 +173,33 @@ class OscilloscopeWidget(QWidget):
         self._scope = scope
         self._last_time: np.ndarray | None = None
         self._last_voltage: np.ndarray | None = None
-        # Rolling buffer of the last _AVERAGE_N raw voltage traces, purely
-        # for the optional averaged display — never touches _last_time /
-        # _last_voltage (Save Trace and everything else stay on raw data).
-        self._avg_buffer: deque[np.ndarray] = deque(maxlen=_AVERAGE_N)
+        # Rolling buffer of the last N captures as (captured_at, voltage_mv),
+        # N set in the GUI, for the averaged display and Save Average — never
+        # touches _last_time / _last_voltage (Save Trace stays on raw data).
+        # _avg_sum is their running sum, so the 30 Hz redraw costs one
+        # trace-length division rather than a mean over N traces;
+        # _avg_time is the time axis they all share.
+        self._avg_buffer: deque[tuple[float, np.ndarray]] = deque(maxlen=_AVERAGE_N_DEFAULT)
+        self._avg_sum: np.ndarray | None = None
+        self._avg_time: np.ndarray | None = None
+        # Background: a snapshot of the average taken with "Set Background".
+        # While "Subtract BG" is on it's subtracted from the display, and
+        # saves get an extra subtracted column — raw data is never altered.
+        self._bg_voltage: np.ndarray | None = None
+        self._bg_time: np.ndarray | None = None
+        self._bg_info: dict | None = None
         # Timestamps of the last _RATE_WINDOW_N received frames, for the
         # live "Acq. rate" readout — measures actual achieved throughput,
         # not a theoretical one.
         self._frame_times: deque[float] = deque(maxlen=_RATE_WINDOW_N)
         self._last_redraw = 0.0
+        # Scope settings snapshotted when the current/last acquisition was
+        # started, for the metadata saved with a trace — the controls may
+        # have been changed since, without affecting the data on screen.
+        self._acq_settings: dict | None = None
+        self._acq_started_at: str | None = None
+        # Set by MainWindow; returns the laser's settings for metadata.
+        self._laser_metadata_provider = None
         self._thread: QThread | None = None
         self._worker: _AcquisitionWorker | None = None
         self._setup_ui()
@@ -343,28 +367,54 @@ class OscilloscopeWidget(QWidget):
         self._btn_save.setEnabled(False)
         self._btn_save.clicked.connect(self._save_trace)
 
-        self._btn_average = QPushButton(f"Average ({_AVERAGE_N})")
+        self._btn_average = QPushButton("Average")
         self._btn_average.setFixedHeight(30)
         self._btn_average.setCheckable(True)
         self._btn_average.setToolTip(
-            f"Display the running average of the last {_AVERAGE_N} captures\n"
+            "Display the running average of the last N captures (N box)\n"
             "instead of the raw single-shot trace. Display only — acquisition,\n"
             "Save Trace, and everything else still use the raw data."
         )
         self._btn_average.toggled.connect(self._on_average_toggled)
 
+        self._spin_avg_n = QSpinBox()
+        self._spin_avg_n.setRange(1, _AVERAGE_N_MAX)
+        self._spin_avg_n.setValue(_AVERAGE_N_DEFAULT)
+        self._spin_avg_n.setPrefix("N = ")
+        self._spin_avg_n.setFixedHeight(30)
+        self._spin_avg_n.setFixedWidth(95)
+        # Apply only on Enter / focus loss / arrows: typing "200" would
+        # otherwise shrink the buffer to 2 on the way, discarding traces.
+        self._spin_avg_n.setKeyboardTracking(False)
+        self._spin_avg_n.setToolTip(
+            "Number of most recent captures averaged (display and saves).\n"
+            "Changing it keeps the most recent traces already collected."
+        )
+        self._spin_avg_n.valueChanged.connect(self._on_avg_n_changed)
+
         self._btn_save_average = QPushButton("Save Average…")
         self._btn_save_average.setFixedHeight(30)
         self._btn_save_average.setEnabled(False)
         self._btn_save_average.setToolTip(
-            f"Save the running average of the last {_AVERAGE_N} captures to CSV,\n"
+            "Save the running average of the last N captures to CSV,\n"
             "regardless of whether the Average display is currently toggled on."
         )
-        self._btn_save_average.clicked.connect(self._save_average_trace)
+        self._btn_save_average.clicked.connect(lambda: self._save_average_trace(False))
+
+        self._btn_save_avg_singles = QPushButton("Save Avg + Singles…")
+        self._btn_save_avg_singles.setFixedHeight(30)
+        self._btn_save_avg_singles.setEnabled(False)
+        self._btn_save_avg_singles.setToolTip(
+            "Save the average of the last N captures, plus each of those N\n"
+            f"captures as its own CSV in a '{_SINGLES_SUBFOLDER}' subfolder next\n"
+            "to it (name_000.csv = oldest … in capture order)."
+        )
+        self._btn_save_avg_singles.clicked.connect(lambda: self._save_average_trace(True))
 
         for btn in (self._btn_single, self._btn_continuous,
                     self._btn_stop, self._btn_save, self._btn_average,
-                    self._btn_save_average):
+                    self._spin_avg_n, self._btn_save_average,
+                    self._btn_save_avg_singles):
             buttons.addWidget(btn)
         buttons.addStretch()
 
@@ -381,6 +431,40 @@ class OscilloscopeWidget(QWidget):
         buttons.addWidget(self._lbl_acq_rate)
 
         outer.addLayout(buttons)
+
+        # --- Background row ---
+        bg_row = QHBoxLayout()
+        self._btn_set_bg = QPushButton("Set Background")
+        self._btn_set_bg.setFixedHeight(30)
+        self._btn_set_bg.setEnabled(False)
+        self._btn_set_bg.setToolTip(
+            "Store the current average of the last N captures as the background\n"
+            "(whether or not the Average display is on). Replaces any previous one."
+        )
+        self._btn_set_bg.clicked.connect(self._set_background)
+
+        self._btn_subtract_bg = QPushButton("Subtract BG")
+        self._btn_subtract_bg.setFixedHeight(30)
+        self._btn_subtract_bg.setCheckable(True)
+        self._btn_subtract_bg.setEnabled(False)
+        self._btn_subtract_bg.setStyleSheet(
+            "QPushButton:checked { background-color: #1E88E5; color: white; font-weight: bold; }"
+        )
+        self._btn_subtract_bg.setToolTip(
+            "Subtract the stored background from the displayed trace (raw or\n"
+            "averaged). Saved files keep the raw voltage_mv column and get an\n"
+            "extra voltage_minus_bg_mv column, plus <name>_background.csv."
+        )
+        self._btn_subtract_bg.toggled.connect(self._on_subtract_bg_toggled)
+
+        self._lbl_bg = QLabel("Background: none")
+        self._lbl_bg.setStyleSheet("color: gray;")
+
+        bg_row.addWidget(self._btn_set_bg)
+        bg_row.addWidget(self._btn_subtract_bg)
+        bg_row.addWidget(self._lbl_bg)
+        bg_row.addStretch()
+        outer.addLayout(bg_row)
 
         return group
 
@@ -511,8 +595,12 @@ class OscilloscopeWidget(QWidget):
 
         self._cb_trig_range.clear()
         self._cb_trig_range.addItems(cls.RANGE_LABELS)
-        if "20 V" in cls.RANGE_LABELS:
-            self._cb_trig_range.setCurrentText("20 V")
+        # 1 V: matches the Red Pitaya's LV jumpers. On the Red Pitaya the
+        # range must match the physical jumper (it only selects the
+        # calibration), and a 20 V setting on an LV input puts the trigger
+        # threshold ~20x too low (220 mV → ~11 mV) → false triggers.
+        if "1 V" in cls.RANGE_LABELS:
+            self._cb_trig_range.setCurrentText("1 V")
         elif cls.RANGE_LABELS:
             self._cb_trig_range.setCurrentIndex(len(cls.RANGE_LABELS) - 1)
         self._cb_trig_range.setEnabled(False)
@@ -585,6 +673,87 @@ class OscilloscopeWidget(QWidget):
         the scope, same as starting a capture from this widget would."""
         return self._get_acq_params()
 
+    # ------------------------------------------------------------------
+    # Metadata
+    # ------------------------------------------------------------------
+
+    def _scope_settings(self) -> dict:
+        """The acquisition controls as currently set, for metadata files."""
+        cls = type(self._scope)
+        rate_label = self._cb_rate.currentText()
+        trig_source = self._cb_trig_source.currentText()
+        settings = {
+            "model": cls.__name__,
+            "channel": self._cb_channel.currentText(),
+            "coupling": self._cb_coupling.currentText(),
+            "range": self._cb_range.currentText(),
+            "sample_rate": rate_label,
+            "sample_rate_hz": cls.SAMPLE_RATES.get(rate_label),
+            "duration_us": self._spin_duration.value(),
+            "pretrigger_us": self._spin_pretrigger.value(),
+            "trigger_level_mv": self._spin_trigger.value(),
+            "trigger_source": trig_source,
+            "trigger_range": None if trig_source == "Same as Ch" else self._cb_trig_range.currentText(),
+            "trigger_edge": self._cb_trig_edge.currentText().lower(),
+        }
+        if isinstance(self._scope, OscilloscopeController):
+            settings["ip"] = self._scope.connection_config()["ip"]
+        return settings
+
+    def set_laser_metadata_provider(self, provider) -> None:
+        """provider() -> dict of laser settings, recorded in metadata files."""
+        self._laser_metadata_provider = provider
+
+    def laser_metadata(self) -> dict | None:
+        if self._laser_metadata_provider is None:
+            return None
+        try:
+            return self._laser_metadata_provider()
+        except Exception as exc:
+            return {"error": f"could not read laser settings: {exc}"}
+
+    def acquisition_metadata(self) -> dict:
+        """Current scope + laser settings, for callers saving their own data
+        with these settings (e.g. the Scan tab)."""
+        return {"scope": self._scope_settings(), "laser": self.laser_metadata()}
+
+    def _write_trace_metadata(
+        self,
+        csv_path: str,
+        t: np.ndarray | None = None,
+        averaged: int | None = None,
+        singles: dict | None = None,
+        background: dict | None = None,
+    ) -> Path:
+        if t is None:
+            t = self._last_time
+        columns = ["time_us", "voltage_mv"]
+        if background is not None:
+            columns.append("voltage_minus_bg_mv")
+        trace = {
+            "file": Path(csv_path).name,
+            "columns": columns,
+            "n_samples": len(t),
+            "sample_interval_us": float(t[1] - t[0]) if len(t) > 1 else None,
+            "time_zero": "trigger event (negative times are pre-trigger)",
+        }
+        if averaged is not None:
+            trace["averaged_captures"] = averaged
+            trace["average_n_setting"] = self._avg_buffer.maxlen
+        if singles is not None:
+            trace["single_traces"] = singles
+        data = {
+            "saved_at": metadata.now_iso(),
+            "acquisition_started_at": self._acq_started_at,
+            "trace": trace,
+            "scope": self._acq_settings,
+            "laser": self.laser_metadata(),
+            "background": background,
+        }
+        path = metadata.sidecar_path(csv_path)
+        metadata.write_json(path, data)
+        return path
+
     def set_scan_active(self, active: bool) -> None:
         """Lock out manual capture while an external scan owns the scope."""
         if active:
@@ -594,11 +763,14 @@ class OscilloscopeWidget(QWidget):
 
     def _start_acquisition(self, continuous: bool) -> None:
         self._stop_acquisition()
-        self._avg_buffer.clear()
+        self._avg_clear()
         self._frame_times.clear()
         self._lbl_acq_rate.setText("-- Hz")
 
         params = self._get_acq_params()
+        self._acq_settings = self._scope_settings()
+        self._acq_settings["mode"] = "continuous" if continuous else "single"
+        self._acq_started_at = metadata.now_iso()
         if continuous and isinstance(self._scope, OscilloscopeController):
             self._worker = _ProcessAcquisitionWorker(self._scope, params)
         else:
@@ -673,11 +845,7 @@ class OscilloscopeWidget(QWidget):
         self._last_time = time_us
         self._last_voltage = voltage_mv
 
-        # A shape change (duration/sample-rate change mid-stream) makes the
-        # buffered traces incomparable — start the rolling average over.
-        if self._avg_buffer and len(self._avg_buffer[-1]) != len(voltage_mv):
-            self._avg_buffer.clear()
-        self._avg_buffer.append(voltage_mv)
+        self._avg_append(time_us, voltage_mv, captured_at)
 
         # Capture time, not arrival time: frames from the acquisition
         # process can arrive in bursts, which would distort the rate.
@@ -689,6 +857,8 @@ class OscilloscopeWidget(QWidget):
         self._refresh_plot()
         self._btn_save.setEnabled(True)
         self._btn_save_average.setEnabled(True)
+        self._btn_save_avg_singles.setEnabled(True)
+        self._btn_set_bg.setEnabled(True)
 
         if len(self._frame_times) >= 2:
             elapsed = self._frame_times[-1] - self._frame_times[0]
@@ -699,6 +869,7 @@ class OscilloscopeWidget(QWidget):
     def _refresh_plot(self) -> None:
         if self._last_time is not None:
             self._curve.setData(self._last_time, self._display_voltage())
+        self._update_bg_label()
 
     def _display_voltage(self) -> np.ndarray | None:
         """What the plot should show for the latest data: the running
@@ -706,12 +877,119 @@ class OscilloscopeWidget(QWidget):
         latest trace. Display-only — never affects _last_voltage/Save Trace.
         """
         if self._btn_average.isChecked() and self._avg_buffer:
-            return np.mean(self._avg_buffer, axis=0)
-        return self._last_voltage
+            voltage = self._avg_mean()
+        else:
+            voltage = self._last_voltage
+        bg = self._bg_for(self._last_time)
+        if voltage is not None and bg is not None:
+            voltage = voltage - bg
+        return voltage
 
     def _on_average_toggled(self, _checked: bool) -> None:
         """Re-render immediately with whatever's already buffered, rather
         than waiting for the next capture to reflect the new toggle state."""
+        self._refresh_plot()
+
+    # --- background subtraction ---
+
+    def _set_background(self) -> None:
+        mean = self._avg_mean()
+        if mean is None:
+            return
+        n = len(self._avg_buffer)
+        self._bg_voltage = np.array(mean, copy=True)
+        self._bg_time = self._avg_time
+        self._bg_info = {
+            "set_at": metadata.now_iso(),
+            "averaged_captures": n,
+            "acquisition_started_at": self._acq_started_at,
+            "scope": self._acq_settings,
+        }
+        self._btn_subtract_bg.setEnabled(True)
+        self._refresh_plot()
+        self.log_message.emit(f"[Scope] Background set from the average of {n} captures")
+
+    def _on_subtract_bg_toggled(self, _checked: bool) -> None:
+        self._refresh_plot()
+
+    def _bg_matches(self, time_us: np.ndarray | None) -> bool:
+        """Whether the background was recorded on the same time axis —
+        not the case after changing duration, sample rate or pre-trigger."""
+        return (
+            self._bg_voltage is not None and time_us is not None
+            and len(time_us) == len(self._bg_time) and time_us[0] == self._bg_time[0]
+        )
+
+    def _bg_for(self, time_us: np.ndarray | None) -> np.ndarray | None:
+        """The background to subtract from data on time_us, or None if
+        subtraction is off or the background doesn't fit that time axis."""
+        if self._btn_subtract_bg.isChecked() and self._bg_matches(time_us):
+            return self._bg_voltage
+        return None
+
+    def _update_bg_label(self) -> None:
+        if self._bg_voltage is None:
+            text, style = "Background: none", "color: gray;"
+        else:
+            text = (f"Background: avg of {self._bg_info['averaged_captures']}, "
+                    f"set {self._bg_info['set_at'][11:19]}")
+            style = ""
+            if self._last_time is not None and not self._bg_matches(self._last_time):
+                text += " — recorded with other timing settings, NOT subtracted"
+                style = "color: #E5A000; font-weight: bold;"
+        if text != self._lbl_bg.text():
+            self._lbl_bg.setText(text)
+            self._lbl_bg.setStyleSheet(style)
+
+    def _save_background_copy(self, csv_path: str) -> dict:
+        """Write the background next to a saved trace (<name>_background.csv)
+        and return its metadata block."""
+        bg_path = Path(csv_path).with_name(Path(csv_path).stem + "_background.csv")
+        self._write_csv(bg_path, self._bg_time, self._bg_voltage)
+        return {
+            "subtracted": True,
+            "file": bg_path.name,
+            "column": "voltage_minus_bg_mv = voltage_mv - background",
+            **self._bg_info,
+        }
+
+    # --- rolling average buffer ---
+
+    def _avg_clear(self) -> None:
+        self._avg_buffer.clear()
+        self._avg_sum = None
+        self._avg_time = None
+
+    def _avg_append(self, time_us: np.ndarray, voltage_mv: np.ndarray, captured_at: float) -> None:
+        # A different time axis (duration / sample rate / pre-trigger
+        # changed) makes the buffered traces incomparable — start over.
+        if self._avg_time is not None and (
+            len(time_us) != len(self._avg_time) or time_us[0] != self._avg_time[0]
+        ):
+            self._avg_clear()
+        if self._avg_sum is None:
+            self._avg_sum = np.array(voltage_mv, dtype=float)
+            self._avg_time = time_us
+        else:
+            if len(self._avg_buffer) == self._avg_buffer.maxlen:
+                self._avg_sum -= self._avg_buffer[0][1]   # about to be evicted
+            self._avg_sum += voltage_mv
+        self._avg_buffer.append((captured_at, voltage_mv))
+
+    def _avg_mean(self) -> np.ndarray | None:
+        if not self._avg_buffer:
+            return None
+        return self._avg_sum / len(self._avg_buffer)
+
+    def _on_avg_n_changed(self, n: int) -> None:
+        """Resize the buffer, keeping the n most recent traces."""
+        kept = list(self._avg_buffer)[-n:]
+        self._avg_buffer = deque(kept, maxlen=n)
+        if kept:
+            self._avg_sum = np.sum([v for _, v in kept], axis=0, dtype=float)
+        else:
+            self._avg_sum = None
+            self._avg_time = None
         self._refresh_plot()
 
     @pyqtSlot(str)
@@ -730,6 +1008,8 @@ class OscilloscopeWidget(QWidget):
         if self._last_time is not None:
             self._btn_save.setEnabled(True)
             self._btn_save_average.setEnabled(True)
+            self._btn_save_avg_singles.setEnabled(True)
+            self._btn_set_bg.setEnabled(True)
         self._btn_stop.setEnabled(False)
         self._btn_single.setEnabled(True)
         self._btn_continuous.blockSignals(True)
@@ -754,27 +1034,83 @@ class OscilloscopeWidget(QWidget):
         )
         if not path:
             return
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+        bg = self._bg_for(self._last_time)
+        self._write_csv(path, self._last_time, self._last_voltage, bg)
+        bg_meta = self._save_background_copy(path) if bg is not None else None
+        meta_path = self._write_trace_metadata(path, background=bg_meta)
+        extra = f", {bg_meta['file']}" if bg_meta else ""
+        self.log_message.emit(f"Trace saved → {path} (+ {meta_path.name}{extra})")
+
+    @staticmethod
+    def _write_csv(path, time_us: np.ndarray, voltage_mv: np.ndarray,
+                   background: np.ndarray | None = None) -> None:
+        """time_us, voltage_mv (raw) — plus voltage_minus_bg_mv when a
+        background is given."""
         with open(path, "w", newline="") as f:
             writer = csv.writer(f)
-            writer.writerow(["time_us", "voltage_mv"])
-            writer.writerows(zip(self._last_time, self._last_voltage))
-        self.log_message.emit(f"Trace saved → {path}")
+            if background is None:
+                writer.writerow(["time_us", "voltage_mv"])
+                writer.writerows(zip(time_us, voltage_mv))
+            else:
+                writer.writerow(["time_us", "voltage_mv", "voltage_minus_bg_mv"])
+                writer.writerows(zip(time_us, voltage_mv, voltage_mv - background))
 
-    def _save_average_trace(self) -> None:
-        if self._last_time is None or not self._avg_buffer:
+    def _save_average_trace(self, with_singles: bool = False) -> None:
+        """Save the average of the buffered captures; with_singles also
+        saves each of those captures to <folder>/single_traces/<name>_NNN.csv."""
+        if not self._avg_buffer:
             return
         self._DEFAULT_SAVE_DIR.mkdir(parents=True, exist_ok=True)
+        title = "Save Average + Single Traces" if with_singles else "Save Average Trace"
         path, _ = QFileDialog.getSaveFileName(
-            self, "Save Average Trace", str(self._DEFAULT_SAVE_DIR),
-            "CSV files (*.csv)"
+            self, title, str(self._DEFAULT_SAVE_DIR), "CSV files (*.csv)"
         )
         if not path:
             return
-        avg_voltage = np.mean(self._avg_buffer, axis=0)
-        with open(path, "w", newline="") as f:
-            writer = csv.writer(f)
-            writer.writerow(["time_us", "voltage_mv"])
-            writer.writerows(zip(self._last_time, avg_voltage))
+        if not path.lower().endswith(".csv"):
+            path += ".csv"
+        # Snapshot now: in Continuous mode new captures keep arriving, and
+        # the average must be exactly the mean of the singles saved with it.
+        frames = list(self._avg_buffer)
+        time_us = self._avg_time
+        n_averaged = len(frames)
+        avg_voltage = np.mean([v for _, v in frames], axis=0)
+        n_wanted = self._avg_buffer.maxlen
+        bg = self._bg_for(time_us)
+
+        singles_meta = None
+        if with_singles:
+            folder = Path(path).parent / _SINGLES_SUBFOLDER
+            folder.mkdir(exist_ok=True)
+            stem = Path(path).stem
+            width = max(3, len(str(n_averaged - 1)))
+            t0 = frames[0][0]
+            files = []
+            for i, (_, voltage) in enumerate(frames):
+                name = f"{stem}_{i:0{width}d}.csv"
+                self._write_csv(folder / name, time_us, voltage, bg)
+                files.append(name)
+            singles_meta = {
+                "folder": _SINGLES_SUBFOLDER,
+                "files": files,
+                "order": "capture order, oldest first",
+                # Seconds since the first single's capture; gaps larger than
+                # one laser period mean shots were missed in between.
+                "capture_time_s": [round(t - t0, 6) for t, _ in frames],
+            }
+
+        self._write_csv(path, time_us, avg_voltage, bg)
+        bg_meta = self._save_background_copy(path) if bg is not None else None
+        meta_path = self._write_trace_metadata(
+            path, t=time_us, averaged=n_averaged, singles=singles_meta, background=bg_meta
+        )
+        note = "" if n_averaged == n_wanted else f" — only {n_averaged} of N = {n_wanted} collected"
+        extra = f" + {n_averaged} singles in {_SINGLES_SUBFOLDER}/" if with_singles else ""
+        if bg_meta:
+            extra += f", {bg_meta['file']}"
         self.log_message.emit(
-            f"Average trace ({len(self._avg_buffer)} captures) saved → {path}"
+            f"Average trace ({n_averaged} captures{note}) saved → {path} "
+            f"(+ {meta_path.name}{extra})"
         )
